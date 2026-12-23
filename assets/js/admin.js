@@ -357,27 +357,150 @@
 	// The stepped audit: the start answers either "continue"
 	// (follow the continuation URL — same token, same nonce —
 	// until a step finishes) or the finish payload itself.
-	function auditStep( json ) {
+	// Each "continue" answer carries the progress counts the
+	// step just saved, and the busy line updates from them.
+	function auditStep( json, statusEl ) {
 		var data = json.data || {};
 		if ( json.success && data.status === 'continue' && data.continue_url ) {
-			return window.fetch( data.continue_url, { credentials: 'same-origin' } )
-				.then( function ( res ) { return res.json(); } )
-				.then( auditStep );
+			if ( statusEl ) {
+				setAuditProgress( statusEl, data );
+			}
+			return fetchStep( data.continue_url, statusEl, 0 );
 		}
 		return data;
 	}
 
+	// One continuation fire, with resume (ET-042, 1.23.0).
+	// The continuation URL names the run, not the step: the
+	// server advances the CURRENT stored state, so re-firing
+	// the same URL after a lost answer performs the NEXT
+	// step — it can never replay a finished one. A fire has
+	// failed when the request rejects (the host killed it
+	// mid-flight), the status is not 2xx, or the body is not
+	// a success payload (an HTML error page where JSON was
+	// expected). On a failure the driver waits and re-fires
+	// the same URL; five failed fires in a row end the chain
+	// through auditFlow's catch, exactly where a stopped
+	// check has always landed. The streak counts this leg
+	// only: a successful payload hands a fresh streak to the
+	// next leg, so what is counted is consecutive failures.
+	var STEP_HALT = 'equalfix-step-halt';
+
+	function fetchStep( url, statusEl, failures ) {
+		return window.fetch( url, { credentials: 'same-origin' } )
+			.then( function ( res ) {
+				if ( ! res.ok ) {
+					throw new Error( 'equalfix-step-failed' );
+				}
+				return res.json();
+			} )
+			.then( function ( json ) {
+				if ( ! json || json.success !== true ) {
+					throw new Error( 'equalfix-step-failed' );
+				}
+				return auditStep( json, statusEl );
+			} )
+			.catch( function ( err ) {
+				if ( err && err.message === STEP_HALT ) {
+					// The guard already tripped on a later
+					// leg; let the halt travel to auditFlow
+					// untouched instead of counting it as
+					// this leg's failure and re-firing.
+					throw err;
+				}
+				var n = failures + 1;
+				if ( n >= 5 ) {
+					throw new Error( STEP_HALT );
+				}
+				var delay = Math.min( 3000 * Math.pow( 2, n - 1 ), 15000 );
+				return new Promise( function ( resolve ) {
+					window.setTimeout( resolve, delay );
+				} ).then( function () {
+					return fetchStep( url, statusEl, n );
+				} );
+			} );
+	}
+
+	// The audit busy line: pages checked so far, from the
+	// step's own counts — or, before the first page (the
+	// discovery step), the finding-pages line. The status
+	// element carries a spinner span plus a text node; only
+	// the text is replaced, so the spinner survives.
+	function setAuditProgress( statusEl, data ) {
+		var done = parseInt( data.pages_done, 10 ) || 0;
+		var total = parseInt( data.pages_total, 10 ) || 0;
+		var text = total > 0
+			? 'Checking your site. ' + done + ' of ' + total + ' pages checked so far.'
+			: 'Checking your site. Finding your pages.';
+		var nodes = statusEl.childNodes;
+		for ( var i = nodes.length - 1; i >= 0; i-- ) {
+			if ( nodes[ i ].nodeType === 3 ) {
+				nodes[ i ].nodeValue = ' ' + text;
+				return;
+			}
+		}
+		statusEl.appendChild( document.createTextNode( text ) );
+	}
+
 	function auditFlow( form, submitter ) {
 		form.setAttribute( 'data-eqf-busy', '1' );
+		var statusEl = form.querySelector( '.equalfix-audit-status' );
 		postForm( form, submitter )
-			.then( auditStep )
+			.then( function ( json ) { return auditStep( json, statusEl ); } )
 			.then( function ( data ) {
 				showNotice( data.message || 'Audit complete.', ! data.ok );
 				return refreshFragment( {} );
 			} )
 			.catch( function () {
-				genericFailure();
+				// The audit flow has its own failure wording:
+				// a stopped check is resumable, not lost.
+				showNotice( 'The check stopped before it finished. The pages checked so far are saved. Open the Overview to continue the check.', true );
 				// Restore a working audit form whatever happened.
+				refreshFragment( {} ).catch( function () {} );
+			} );
+	}
+
+	// Continue a stored partial run (ET-042 amendment,
+	// 1.23.0). The Overview's "Continue this check" link is a
+	// classic link: without JS it steps the run one page per
+	// click, exactly as shipped, and this layer leaves that
+	// behaviour untouched. With JS, one click hands the run
+	// to the same resumable driver the start flow uses: the
+	// link's href IS the run's continuation URL, and its AJAX
+	// form is that URL plus the equalfix_ajax flag — the same
+	// transformation the server applies when it mints a
+	// continue payload. From there the driver owns the run:
+	// same failure definition, same backoff, same five-fire
+	// halt onto the same stopped notice auditFlow shows.
+	function continueFlow( link ) {
+		var url = new URL( link.href, window.location.href );
+		url.searchParams.set( 'equalfix_ajax', '1' );
+		var box = container();
+		var statusEl = box ? box.querySelector( '.equalfix-audit-status' ) : null;
+		// Busy state, as in the start flow: the panel's own
+		// controls are disabled while the run is live, and the
+		// audit busy line shows; the step payloads then keep
+		// its counts current through setAuditProgress.
+		var panel = link.closest ? link.closest( '.notice' ) : null;
+		if ( panel ) {
+			panel.setAttribute( 'data-eqf-busy', '1' );
+			var btns = panel.querySelectorAll( 'button[type="submit"], input[type="submit"]' );
+			for ( var i = 0; i < btns.length; i++ ) {
+				btns[ i ].disabled = true;
+			}
+		}
+		link.classList.add( 'disabled' );
+		link.setAttribute( 'aria-disabled', 'true' );
+		if ( statusEl ) {
+			statusEl.style.display = 'inline-block';
+		}
+		fetchStep( url.toString(), statusEl, 0 )
+			.then( function ( data ) {
+				showNotice( data.message || 'Audit complete.', ! data.ok );
+				return refreshFragment( {} );
+			} )
+			.catch( function () {
+				showNotice( 'The check stopped before it finished. The pages checked so far are saved. Open the Overview to continue the check.', true );
 				refreshFragment( {} ).catch( function () {} );
 			} );
 	}
@@ -453,6 +576,29 @@
 		} ).catch( function () {
 			window.location.href = a.href;
 		} );
+	} );
+
+	// The partial run's Continue link: intercept into the
+	// resumable driver (continueFlow). Any other click on it
+	// — JS off, this layer absent, a click outside the tab
+	// body — follows the link natively, as shipped.
+	document.addEventListener( 'click', function ( ev ) {
+		var t = ev.target;
+		var a = t && t.closest ? t.closest( 'a' ) : null;
+		if ( ! a || ! a.href || a.href.indexOf( 'equalfix_continue=' ) === -1 ) {
+			return;
+		}
+		var box = container();
+		if ( ! box || ! box.contains( a ) ) {
+			return;
+		}
+		var panel = a.closest ? a.closest( '.notice' ) : null;
+		if ( panel && panel.getAttribute( 'data-eqf-busy' ) ) {
+			ev.preventDefault();
+			return;
+		}
+		ev.preventDefault();
+		continueFlow( a );
 	} );
 
 	window.addEventListener( 'popstate', function () {
